@@ -1,8 +1,8 @@
 #include "TASSupport.h"
 
 #include <cstdio>
+#include <cmath>
 #include <ctime>
-#include <thread>
 #include <sys/stat.h>
 
 #include <BML/Bui.h>
@@ -23,6 +23,7 @@ void BMLExit(IMod *mod) {
 }
 
 void TASSupport::OnLoad() {
+    TasReplay::InitConfig(*GetConfig());
     GetConfig()->SetCategoryComment("Misc", "Miscellaneous");
 
     m_Enabled = GetConfig()->GetProperty("Misc", "Enable");
@@ -56,6 +57,10 @@ void TASSupport::OnLoad() {
     m_ExitOnFinish = GetConfig()->GetProperty("Misc", "ExitOnFinish");
     m_ExitOnFinish->SetComment("Automatically exit game when TAS playing finished");
     m_ExitOnFinish->SetDefaultBoolean(false);
+
+    m_PlayThroughSettlement = GetConfig()->GetProperty("Misc", "PlayThroughSettlement");
+    m_PlayThroughSettlement->SetComment("Keep TAS timing through score settlement. After EOF, use neutral input and the last positive frame duration.");
+    m_PlayThroughSettlement->SetDefaultBoolean(false);
 
     m_ExitKey = GetConfig()->GetProperty("Misc", "ExitKey");
     m_ExitKey->SetComment("Press to exit game quickly");
@@ -92,10 +97,8 @@ void TASSupport::OnLoad() {
 }
 
 void TASSupport::OnUnload() {
-    if (m_Enabled->GetBoolean()) {
-        ShutdownHooks();
-    }
-
+    m_Replay.End();
+    ShutdownHooks();
     MH_Uninitialize();
 }
 
@@ -104,6 +107,7 @@ void TASSupport::OnModifyConfig(const char *category, const char *key, IProperty
         if (m_Enabled->GetBoolean()) {
             InitHooks();
         } else {
+            OnStop();
             ShutdownHooks();
         }
     }
@@ -156,6 +160,7 @@ void TASSupport::OnLoadScript(const char *filename, CKBehavior *script) {
 }
 
 void TASSupport::OnProcess() {
+    m_Replay.OnProcess();
     if (m_Enabled->GetBoolean()) {
         Bui::ImGuiContextScope scope;
 
@@ -264,12 +269,14 @@ void TASSupport::OnPostStartMenu() {
 }
 
 void TASSupport::OnExitGame() {
+    m_Replay.End();
     m_Level01 = nullptr;
 }
 
 void TASSupport::OnPreLoadLevel() { OnStart(); }
 
 void TASSupport::OnStartLevel() {
+    m_Replay.Start();
     if (IsRecording()) {
         auto &sector = m_NewRecord.NewSector();
         sector.id = (int) m_NewRecord.GetSectorCount();
@@ -283,6 +290,14 @@ void TASSupport::OnPreResetLevel() { OnStop(); }
 void TASSupport::OnPreExitLevel() { OnStop(); }
 
 void TASSupport::OnLevelFinish() {
+    m_Replay.Finish();
+    // The counter and point particles can still update after LevelFinish.
+    // Recording keeps its existing cutoff, even during simultaneous playback.
+    if (IsPlaying() && !IsRecording() && m_PlayThroughSettlement->GetBoolean() && m_LastPlaybackDelta > 0.0f) {
+        m_Settling = true;
+        GetLogger()->Info("Keeping TAS timing through score settlement.");
+        return;
+    }
     if (IsRecording()) {
         auto &sector = m_NewRecord.GetCurrentSector();
         sector.frameEnd = (int) m_NewRecord.GetFrameIndex();
@@ -292,9 +307,29 @@ void TASSupport::OnLevelFinish() {
     OnFinish();
 }
 
+void TASSupport::OnPreEndLevel() {
+    if (m_Settling) {
+        GetLogger()->Info("TAS score settlement complete.");
+        auto *energy = m_BML->GetArrayByName("Energy");
+        if (energy && energy->GetRowCount() && energy->GetColumnCount() >= 2) {
+            int points = 0, lives = 0;
+            energy->GetElementValue(0, 0, &points);
+            energy->GetElementValue(0, 1, &lives);
+            GetLogger()->Info("TAS settled at %.9g ms with %d energy and %d lives.",
+                              static_cast<double>(m_BML->GetSRScore()), points, lives);
+        }
+        OnFinish();
+    }
+}
+
 void TASSupport::OnBallOff() {
+    m_Replay.BallOff();
     if (m_Enabled->GetBoolean() && IsPlaying() && m_ExitOnDead->GetBoolean())
         m_BML->ExitGame();
+}
+
+void TASSupport::OnUnphysicalize(CK3dEntity *target) {
+    m_Replay.BeforeRemove(target);
 }
 
 void TASSupport::OnPreCheckpointReached() {
@@ -350,18 +385,11 @@ void TASSupport::OnPhysicalize(CK3dEntity *target, CKBOOL fixed, float friction,
 #endif
 
 void TASSupport::OnStart() {
-    if (!m_Enabled->GetBoolean())
+    if (!m_Enabled->GetBoolean() || !m_Hooked)
         return;
 
     m_BML->AddTimer(1ul, [this]() {
         ResetPhysicsTime();
-    });
-
-    CKTimeManagerHook::AddPostCallback([this](CKBaseManager *) {
-        OnPreProcessTime();
-    });
-    CKInputManagerHook::AddPostCallback([this](CKBaseManager *) {
-        OnPreProcessInput();
     });
 
     AcquireKeyBindings();
@@ -375,29 +403,39 @@ void TASSupport::OnStart() {
 
     if (m_CurrentRecord && m_CurrentRecord->IsLoaded()) {
         m_CurrentRecord->ResetFrame();
+        m_Settling = false;
+        m_LastPlaybackDelta = 0.0f;
 
         m_BML->SendIngameMessage("Start playing TAS.");
         m_State |= TAS_PLAYING;
     }
+
+    if (!IsIdle())
+        m_Replay.Begin(*m_BML, *GetLogger(), *GetConfig());
 }
 
 void TASSupport::OnStop() {
-    if (!m_Enabled->GetBoolean() || IsIdle())
+    m_Replay.End();
+    if (IsIdle())
         return;
 
     if (IsRecording()) {
         m_BML->SendIngameMessage("TAS recording stopped.");
         SetupNewRecord();
-        m_BML->SendIngameMessage(("TAS record saved to " + m_NewRecord.GetName()).c_str());
-        std::thread([this]() {
+        // The next operation may exit the game and unload this module.
+        try {
             m_NewRecord.Save();
+            m_BML->SendIngameMessage(("TAS record saved to " + m_NewRecord.GetName()).c_str());
             m_NewRecord.Clear();
-        }).detach();
-
+        } catch (const std::exception &e) {
+            m_BML->SendIngameMessage((std::string("Failed to save TAS file: ") + e.what()).c_str());
+        }
         m_Record->SetBoolean(false);
     }
 
     if (IsPlaying()) {
+        m_Settling = false;
+        m_LastPlaybackDelta = 0.0f;
         ResetKeyboardState(m_InputHook->GetKeyboardState());
         m_CurrentRecord->Clear();
         m_BML->SendIngameMessage("TAS playing stopped.");
@@ -406,9 +444,6 @@ void TASSupport::OnStop() {
             m_BML->ExitGame();
         }
     }
-
-    CKTimeManagerHook::ClearPostCallbacks();
-    CKInputManagerHook::ClearPostCallbacks();
 
     if (!m_Legacy) {
         m_BML->AddTimer(1ul, [this]() {
@@ -425,11 +460,14 @@ void TASSupport::OnFinish() {
 }
 
 void TASSupport::OnPreProcessInput() {
+    m_Replay.CheckPrecision();
     if (IsPlaying()) {
         if (m_CurrentRecord->IsPlaying()) {
             const auto state = m_CurrentRecord->GetFrames().inputState;
             SetKeyboardState(m_InputHook->GetKeyboardState(), state);
             m_CurrentRecord->NextFrame();
+        } else if (m_Settling) {
+            ResetKeyboardState(m_InputHook->GetKeyboardState());
         } else {
             OnStop();
         }
@@ -442,10 +480,16 @@ void TASSupport::OnPreProcessInput() {
 }
 
 void TASSupport::OnPreProcessTime() {
+    // Check before the physics update, even after frames that skipped rendering.
+    m_Replay.CheckPrecision();
     if (IsPlaying()) {
         if (m_CurrentRecord->IsPlaying()) {
             const float delta = m_CurrentRecord->GetFrames().deltaTime;
+            if (delta > 0.0f && std::isfinite(delta))
+                m_LastPlaybackDelta = delta;
             m_TimeManager->SetLastDeltaTime(delta);
+        } else if (m_Settling) {
+            m_TimeManager->SetLastDeltaTime(m_LastPlaybackDelta);
         } else {
             OnStop();
         }
@@ -607,9 +651,19 @@ void TASSupport::InitHooks() {
     if (m_Hooked)
         return;
 
-    CKTimeManagerHook::Enable(m_TimeManager);
     auto *inputManager = (CKInputManager *) m_BML->GetCKContext()->GetManagerByGuid(INPUT_MANAGER_GUID);
-    CKInputManagerHook::Enable(inputManager);
+    if (!CKTimeManagerHook::Enable(m_TimeManager) || !CKInputManagerHook::Enable(inputManager)) {
+        CKTimeManagerHook::Disable();
+        CKInputManagerHook::Disable();
+        GetLogger()->Error("Could not initialize TAS timing and input.");
+        return;
+    }
+
+    // Register once per enabled lifetime. EOF may call OnStop from one of these
+    // callbacks, so removal during playback would invalidate its own iterator.
+    CKTimeManagerHook::AddPostCallback([this](CKBaseManager *) { OnPreProcessTime(); });
+    CKInputManagerHook::AddPostCallback([this](CKBaseManager *) { OnPreProcessInput(); });
+    m_Hooked = true;
 
     if (!m_Legacy) {
         HookPhysicsRT();
@@ -623,6 +677,7 @@ void TASSupport::ShutdownHooks() {
 
     CKTimeManagerHook::Disable();
     CKInputManagerHook::Disable();
+    m_Hooked = false;
 
     if (!m_Legacy) {
         UnhookPhysicsRT();
@@ -785,6 +840,7 @@ void TASSupport::ResetKeyboardState(unsigned char *dest) const {
         dest[m_KeyShift] = KS_IDLE;
         dest[m_KeySpace] = KS_IDLE;
         dest[CKKEY_ESCAPE] = KS_IDLE;
+        dest[CKKEY_RETURN] = KS_IDLE;
     }
 }
 

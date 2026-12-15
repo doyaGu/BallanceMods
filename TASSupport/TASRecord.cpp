@@ -2,6 +2,7 @@
 
 #include <sstream>
 #include <fstream>
+#include <limits>
 
 #include <miniz.h>
 
@@ -350,6 +351,38 @@ bool GameFrame::Deserialize(std::istream &in) {
            inputState.Deserialize(in);
 }
 
+// The Win32 legacy format is a float followed by nine bits in a 32-bit
+// word. Do not depend on the compiler's bit-field layout or struct padding.
+namespace {
+constexpr uint8_t InputState::*LegacyKeys[] = {
+    &InputState::keyUp, &InputState::keyDown, &InputState::keyLeft, &InputState::keyRight,
+    &InputState::keyShift, &InputState::keySpace, &InputState::keyQ, &InputState::keyEsc,
+    &InputState::keyEnter
+};
+}
+
+bool GameFrame::SerializeLegacy(std::ostream &out) const {
+    uint32_t mask = 0;
+    uint32_t bit = 1;
+    for (auto key : LegacyKeys) {
+        if (inputState.*key & 1u)
+            mask |= bit;
+        bit <<= 1;
+    }
+    return Write(out, deltaTime) && Write(out, mask);
+}
+
+bool GameFrame::DeserializeLegacy(std::istream &in) {
+    uint32_t mask;
+    if (!Read(in, deltaTime) || !Read(in, mask))
+        return false;
+    for (auto key : LegacyKeys) {
+        inputState.*key = static_cast<uint8_t>(mask & 1u);
+        mask >>= 1;
+    }
+    return true;
+}
+
 bool TASRecord::CompressData(const std::vector<uint8_t> &input, std::vector<uint8_t> &output) {
     uLongf compressedSize = compressBound(input.size());
     output.resize(compressedSize);
@@ -361,16 +394,19 @@ bool TASRecord::CompressData(const std::vector<uint8_t> &input, std::vector<uint
 }
 
 bool TASRecord::DecompressData(const std::vector<uint8_t> &input, std::vector<uint8_t> &output) {
-    uLongf decompressedSize = input.size() * 4; // Start with an estimated size
-    output.resize(decompressedSize);
+    const auto limit = (std::numeric_limits<uLongf>::max)();
+    if (input.empty() || input.size() > limit / 4)
+        return false;
+    uLongf capacity = static_cast<uLongf>(input.size()) * 4;
     while (true) {
+        output.resize(capacity);
+        uLongf decompressedSize = capacity;
         int res = uncompress(output.data(), &decompressedSize, input.data(), input.size());
         if (res == Z_OK) {
             output.resize(decompressedSize);
             return true;
-        } else if (res == Z_BUF_ERROR) {
-            decompressedSize *= 2;
-            output.resize(decompressedSize);
+        } else if (res == Z_BUF_ERROR && capacity <= limit / 2) {
+            capacity *= 2;
         } else {
             return false;
         }
@@ -385,7 +421,10 @@ void TASRecord::Load() {
         throw std::runtime_error("Failed to open file for reading");
 
     file.seekg(0, std::ios_base::end);
-    size_t size = file.tellg();
+    const std::streamoff end = file.tellg();
+    if (end < 0 || static_cast<uint64_t>(end) > (std::numeric_limits<size_t>::max)())
+        throw std::runtime_error("Invalid TAS file size");
+    const auto size = static_cast<size_t>(end);
     file.seekg(0);
 
     if (size < sizeof(uint32_t) * 2) {
@@ -393,30 +432,30 @@ void TASRecord::Load() {
         throw std::runtime_error("Invalid file format");
     }
 
+    // File layout is independent of LegacyMode (game script compatibility).
+    // A valid legacy byte count is divisible by eight, unlike MAGIC_NUMBER.
+    uint32_t header;
+    if (!Serializable::Read(file, header))
+        throw std::runtime_error("Missing TAS header");
+    m_Legacy = header != MAGIC_NUMBER;
     if (!m_Legacy) {
-        uint32_t magic, version;
-        Serializable::Read(file, magic);
-        if (magic != MAGIC_NUMBER) {
-            file.close();
-            throw std::runtime_error("Unknown file magic number");
-        }
-
-        Serializable::Read(file, version);
+        uint32_t version;
+        if (!Serializable::Read(file, version))
+            throw std::runtime_error("Missing TAS version");
         if (version > VERSION) {
             file.close();
             throw std::runtime_error("Unsupported file version");
         }
 
-        Serializable::Read(file, m_Flags);
-
         uint32_t checksum;
-        Serializable::Read(file, checksum);
-
         size_t compressedSize;
-        Serializable::Read(file, compressedSize);
+        if (!Serializable::Read(file, m_Flags) || !Serializable::Read(file, checksum) ||
+            !Serializable::Read(file, compressedSize) || compressedSize != size - static_cast<size_t>(file.tellg()))
+            throw std::runtime_error("Invalid TAS payload size");
 
         std::vector<uint8_t> compressedData(compressedSize);
-        Serializable::ReadBytes(file, compressedData.data(), compressedSize);
+        if (!Serializable::ReadBytes(file, compressedData.data(), compressedSize))
+            throw std::runtime_error("Truncated TAS payload");
         file.close();
 
         uint32_t checksumInFile = crc32(0, compressedData.data(), compressedData.size());
@@ -432,10 +471,14 @@ void TASRecord::Load() {
 
         VectorInputStream memStream(decompressedData);
 
-        Serializable::ReadString(memStream, m_MapName);
-
         size_t frameCount;
-        Serializable::Read(memStream, frameCount);
+        size_t mapSize;
+        if (!Serializable::Read(memStream, mapSize) || mapSize > static_cast<size_t>(memStream.rdbuf()->in_avail()))
+            throw std::runtime_error("Invalid TAS map name");
+        m_MapName.resize(mapSize);
+        if (!memStream.read(m_MapName.data(), mapSize) || !Serializable::Read(memStream, frameCount) ||
+            frameCount > static_cast<size_t>(memStream.rdbuf()->in_avail()) / (sizeof(float) + 9))
+            throw std::runtime_error("Invalid TAS frame data");
 
         m_Frames.resize(frameCount);
         for (auto &frame : m_Frames) {
@@ -445,7 +488,10 @@ void TASRecord::Load() {
         }
 
         size_t sectorCount;
-        Serializable::Read(memStream, sectorCount);
+        constexpr size_t minSectorBytes = 3 * sizeof(int) + 2 * sizeof(VxVector) + sizeof(size_t);
+        if (!Serializable::Read(memStream, sectorCount) ||
+            sectorCount > static_cast<size_t>(memStream.rdbuf()->in_avail()) / minSectorBytes)
+            throw std::runtime_error("Invalid TAS sector count");
 
         m_Sectors.resize(sectorCount);
         for (auto &sector : m_Sectors) {
@@ -454,10 +500,12 @@ void TASRecord::Load() {
             }
         }
     } else {
-        uint32_t decompressedSize;
-        Serializable::Read(file, decompressedSize);
-        std::vector<uint8_t> compressedData(size - sizeof(size_t));
-        Serializable::ReadBytes(file, compressedData.data(), size - sizeof(size_t));
+        const uint32_t decompressedSize = header;
+        if (decompressedSize % GameFrame::LegacySize != 0)
+            throw std::runtime_error("Invalid legacy TAS frame size");
+        std::vector<uint8_t> compressedData(size - sizeof(header));
+        if (!Serializable::ReadBytes(file, compressedData.data(), compressedData.size()))
+            throw std::runtime_error("Truncated legacy TAS payload");
         file.close();
 
         std::vector<uint8_t> decompressedData;
@@ -472,11 +520,11 @@ void TASRecord::Load() {
 
         VectorInputStream memStream(decompressedData);
 
-        size_t frameCount = decompressedData.size() / (sizeof(float) + sizeof(uint32_t));
+        size_t frameCount = decompressedData.size() / GameFrame::LegacySize;
         m_Frames.resize(frameCount);
         for (auto &frame : m_Frames) {
-            if (!frame.Deserialize(memStream)) {
-                throw std::runtime_error("Failed to deserialize a frame");
+            if (!frame.DeserializeLegacy(memStream)) {
+                throw std::runtime_error("Failed to deserialize a legacy frame");
             }
         }
     }
@@ -526,14 +574,16 @@ void TASRecord::Save() const {
         Serializable::Write(file, checksum);
 
         size_t compressedSize = compressedData.size();
-        Serializable::Write(file, compressedSize);
-        Serializable::WriteBytes(file, compressedData.data(), compressedSize);
-
+        if (!Serializable::Write(file, compressedSize) ||
+            !Serializable::WriteBytes(file, compressedData.data(), compressedSize))
+            throw std::runtime_error("Failed to write TAS file");
         file.close();
+        if (!file)
+            throw std::runtime_error("Failed to close TAS file");
     } else {
         for (const auto &frame : m_Frames) {
-            if (!frame.Serialize(memStream)) {
-                throw std::runtime_error("Failed to serialize a frame");
+            if (!frame.SerializeLegacy(memStream)) {
+                throw std::runtime_error("Failed to serialize a legacy frame");
             }
         }
 
@@ -546,10 +596,12 @@ void TASRecord::Save() const {
         if (!file.is_open())
             throw std::runtime_error("Failed to open file for writing");
 
-        size_t compressedSize = compressedData.size();
-        Serializable::Write(file, compressedSize);
-        Serializable::WriteBytes(file, compressedData.data(), compressedSize);
-
+        const auto byteCount = static_cast<uint32_t>(data.size());
+        if (!Serializable::Write(file, byteCount) ||
+            !Serializable::WriteBytes(file, compressedData.data(), compressedData.size()))
+            throw std::runtime_error("Failed to write legacy TAS file");
         file.close();
+        if (!file)
+            throw std::runtime_error("Failed to close legacy TAS file");
     }
 }

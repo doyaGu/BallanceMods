@@ -7,6 +7,7 @@
 
 #include "physics_RT.h"
 #include "TASRecord.h"
+#include "TasReplay.h"
 
 MOD_EXPORT IMod *BMLEntry(IBML *bml);
 MOD_EXPORT void BMLExit(IMod *mod);
@@ -45,7 +46,9 @@ public:
     void OnPreResetLevel() override;
     void OnPreExitLevel() override;
     void OnLevelFinish() override;
+    void OnPreEndLevel() override;
     void OnBallOff() override;
+    void OnUnphysicalize(CK3dEntity *target) override;
     void OnPreCheckpointReached() override;
     void OnPostCheckpointReached() override;
 
@@ -105,12 +108,15 @@ public:
     CKKEYBOARD m_KeySpace = CKKEY_SPACE;
 
     int m_State = TAS_IDLE;
+    bool m_Settling = false;
+    float m_LastPlaybackDelta = 0.0f;
     int m_CurrentPage = 0;
     bool m_ShowMenu = false;
     bool m_Hooked = false;
     bool m_Legacy = false;
 
     TASRecord m_NewRecord;
+    TasReplay m_Replay;
     TASRecord m_RecordOnStartup;
     std::vector<TASRecord> m_Records;
     TASRecord *m_CurrentRecord = nullptr;
@@ -131,6 +137,7 @@ public:
     IProperty *m_SkipRender = nullptr;
     IProperty *m_ExitOnDead = nullptr;
     IProperty *m_ExitOnFinish = nullptr;
+    IProperty *m_PlayThroughSettlement = nullptr;
     IProperty *m_ExitKey = nullptr;
     IProperty *m_LoadTAS = nullptr;
     IProperty *m_LoadLevel = nullptr;
