@@ -1,10 +1,25 @@
-# TASSupport replay settings
+# TASSupport
 
-This version runs on the **official BML+ 0.3.14** and x86 Ballance Player 0.3.9. The loader, original physics DLL and game assets on disk stay unchanged. Use a single copy of TASSupport. Disable separate contact order, camera turn and replacement TAS plugins for the same replay.
+Tested with the 32-bit Ballance Player 0.3.9 and official BML+ 0.3.14. Install `TASSupport.bmodp` in `ModLoader/Mods` and put recordings in `ModLoader/TASRecords`. Disable other TAS, contact-order and camera-turn mods to avoid applying the same fixes twice.
 
-## Build on Windows
+## Playback settings
 
-Use Visual Studio 2022 with Win32 C++ support, CMake, Virtools SDK 2.1 and the [BML+ 0.3.14 SDK](https://github.com/doyaGu/BallanceModLoaderPlus/releases/tag/v0.3.14). Run from the BallanceMods repository root with the two SDK paths set in the environment.
+Set `Misc.Enable` to `1` in `ModLoader/Configs/TASSupport.cfg` with the game closed. Existing values override the defaults below. Recording and playback read the `Replay` options at startup and restore the original state when they stop.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `Replay.Enabled` | 1 | Turns the four options below on or off as a group. |
+| `Replay.StableContacts` | 1 | Orders movable contacts by CK object ID. Check for `CK order 1` in the log. Unsupported physics builds produce a warning and keep their original order. |
+| `Replay.ResetPlayerForces` | 1 | Clears input force references and detaches collision sound listeners when the player body is removed during a transformation or respawn. |
+| `Replay.GuardPrecision` | 1 | Restores the Player's x87 precision on the game thread while preserving rounding and exception masks. |
+| `Replay.LosslessTurns264` | 0 | Uses a 249 ms quarter turn and restores exact axes at handover. Only enable for 264 Hz recordings with movement keys remapped at the turn. |
+| `Misc.PlayThroughSettlement` | 1 | Keeps the recorded clock and remaining inputs from LevelFinish to PreEndLevel. If the movie ends during settlement, the player receives neutral input at the last valid frame duration. |
+
+Set `Misc.PlayThroughSettlement` to `0` to stop at LevelFinish. Simultaneous recording retains that cutoff. Unfinished movies stop at EOF. Older recordings may depend on a different contact order. The reader detects legacy eight-byte frames and version 1 containers automatically. `Misc.LegacyMode` controls game script compatibility separately.
+
+## Build and test
+
+Run from the repository root using Visual Studio 2022 with Win32 C++ support. Set `BML_SDK` and `VIRTOOLS_SDK_PATH` to the [BML+ SDK](https://github.com/doyaGu/BallanceModLoaderPlus/releases/tag/v0.3.14) and Virtools SDK 2.1 directories.
 
 ```powershell
 git submodule update --init TASSupport/minhook TASSupport/miniz
@@ -15,45 +30,4 @@ cmake --build build-tas --config Release --target TASSupport TASRecordTests
 ctest --test-dir build-tas/TASSupport -C Release --output-on-failure
 ```
 
-Copy `build-tas/TASSupport/Release/TASSupport.bmodp` into `ModLoader/Mods`. Back up any previous plugin and configuration before replacing them. Movies go in `ModLoader/TASRecords`. The reader identifies a legacy compressed eight-byte frame file or a version 1 container from its header. The existing LegacyMode setting controls the gameplay compatibility path independently of the file format.
-
-## Playback
-
-Enable TAS with `Misc.Enable` when you want to record or play a movie. Contact ordering, input cleanup, x87 precision protection and timing through settlement are **on by default**. A saved setting of `0` still disables the corresponding option. When upgrading, check `ModLoader/Configs/TASSupport.cfg` with the game closed, especially if you previously disabled `Replay.Enabled` or `Misc.PlayThroughSettlement`.
-
-The following example enables TAS with normal rendering. For automatic playback set AutoLoadTAS to a movie basename without the suffix and AutoLoadLevel to a number from 1 to 13.
-
-```text
-Misc {
-    B Enable 1
-    B Record 0
-    B LegacyMode 1
-    B PlayThroughSettlement 1
-    I SkipRenderUntil 0
-    B ExitOnDead 0
-    B ExitOnFinish 0
-}
-Replay {
-    B Enabled 1
-    B StableContacts 1
-    B ResetPlayerForces 1
-    B GuardPrecision 1
-    B LosslessTurns264 0
-}
-```
-
-- **PlayThroughSettlement** keeps the movie's timing and remaining inputs from LevelFinish through PreEndLevel. At EOF after LevelFinish, input goes neutral and the last positive recorded delta is reused. An unfinished movie still stops at EOF. Simultaneous recording retains the original cutoff. Set this to `0` for the previous cutoff at LevelFinish. The settlement log reports energy and lives before the level bonus.
-- **Replay.Enabled** controls the four replay fixes. They are latched when recording or playback starts. No active TAS means no contact, precision or camera changes.
-- **StableContacts** replaces the address comparison for pairs of movable objects with a CK object ID comparison. It checks the original x86 physics code before applying a temporary change inside the game process. If the engine differs or another mod already replaced the comparison, the plugin logs a warning and skips it. Check for `CK order 1` in the log.
-- **ResetPlayerForces** clears the old player body's input force references at OnUnphysicalize. It also stops any active Hit Sounds listeners still targeting that body. Unpausing during a transformation can otherwise leave the new ball using listeners for the removed ball. The normal game script attaches fresh listeners to the new body.
-- **GuardPrecision** checks the x87 precision field on the game thread during timing and input processing, before physics, and during OnProcess. It preserves the rounding mode and exception masks. The initial precision is restored at playback stop.
-- **LosslessTurns264** defaults to off. For movies authored for it at 264 Hz, the quarter turn takes 249 ms. The orientation is reconstructed from the previous axes and reset on respawn. Equivalent fixed-view inputs must remap the movement keys at handover. Enabling this option alone cannot convert a movie. It is not a guarantee for arbitrary frame rates, turn timings or custom camera graphs.
-
-The contact and x87 changes target the original 32-bit Windows game. Deterministic ordering selects one branch of older recordings. An old movie may rely on another order and still fail to finish. Compare the same Player, loader, TAS settings and input bytes when diagnosing a mismatch.
-
-## Replay regression checks
-
-1. On level 7, pause just as the wooden ball starts transforming. Resume while holding two directions. Let the paper ball fall and respawn. Check that the loader reports the detached listeners and cleared handles, the Player log has no Sound_Manager collision detection error, and closing the game succeeds. Repeat from cold starts. A normally timed transformation should need no cleanup.
-2. Play the same 264 Hz input through the finish with rendering skipped and with rendering enabled. With PlayThroughSettlement enabled, compare the recorded score at PreEndLevel.
-3. Compare a fixed-view movie with an equivalent movie containing turns, using the matching turn setting for each. Check position, velocity, angular velocity, energy, lives and the in-game clock through respawn. Compare camera axes separately.
-4. For a negative control, turn Replay.Enabled off before launch. Check that no replay fixes are reported and that normal playback still starts and stops.
+For an in-game check, pause during a ball change, resume with a direction held and respawn. Compare the player's motion and final energy across repeated playbacks. For lossless turns, compare the same motion against a fixed-view recording through the handover and respawn.
