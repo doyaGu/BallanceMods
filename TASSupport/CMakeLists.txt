@@ -8,6 +8,7 @@ add_subdirectory(miniz EXCLUDE_FROM_ALL)
 set(TASSUPPORT_SOURCES
         TASSupport.cpp TASSupport.h
         TasReplay.cpp TasReplay.h
+        VirtualOrder.cpp VirtualOrder.h
         TASRecord.cpp TASRecord.h
         TASHook.cpp TASHook.h
         physics_RT.cpp physics_RT.h
