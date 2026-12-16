@@ -1,7 +1,5 @@
 #pragma once
 
-#include <mutex>
-
 #include "Hook.h"
 
 #include "CKTimeManager.h"
@@ -22,19 +20,17 @@ public:
     using CallbackType = typename InterceptorType::CallbackType;
 
     static bool Enable(CKBaseManager *manager) {
-        static std::once_flag flag;
-        std::call_once(flag, [&]() {
-            // Extract function pointer from vtable
-            void **vtable = *reinterpret_cast<void ***>(manager);
-            auto preProcessFunc = *reinterpret_cast<MethodType *>(&vtable[5]);
-
-            // Enable hook and interceptor
-            if (s_PreProcessHook.Enable(preProcessFunc, &PreProcessHook::PreProcessDetour)) {
-                s_PreProcessInterceptor = new HookInterceptor<MethodType>(s_PreProcessHook);
-            }
-        });
-
-        return s_PreProcessHook.GetOriginal() != nullptr;
+        // A mod can be disabled and re-enabled without restarting the Player.
+        if (s_PreProcessInterceptor)
+            return true;
+        if (!manager)
+            return false;
+        void **vtable = *reinterpret_cast<void ***>(manager);
+        auto preProcessFunc = *reinterpret_cast<MethodType *>(&vtable[5]);
+        if (!s_PreProcessHook.Enable(preProcessFunc, &PreProcessHook::PreProcessDetour))
+            return false;
+        s_PreProcessInterceptor = new HookInterceptor<MethodType>(s_PreProcessHook);
+        return true;
     }
 
     static void Disable() {

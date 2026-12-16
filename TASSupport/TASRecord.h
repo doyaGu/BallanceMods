@@ -237,6 +237,9 @@ struct GameFrame : Serializable {
 
     bool Serialize(std::ostream &out) const override;
     bool Deserialize(std::istream &in) override;
+    bool SerializeLegacy(std::ostream &out) const;
+    bool DeserializeLegacy(std::istream &in);
+    static constexpr size_t LegacySize = sizeof(float) + sizeof(uint32_t);
 };
 
 class TASRecord {
@@ -306,6 +309,8 @@ public:
 
     void Clear() {
         m_Loaded = false;
+        m_MapName.clear();
+        m_Flags = 0;
         m_FrameIndex = 0;
         m_Frames.clear();
         m_SectorIndex = 0;
