@@ -19,7 +19,9 @@ Copy `build-tas/TASSupport/Release/TASSupport.bmodp` into `ModLoader/Mods`. Back
 
 ## Playback
 
-Edit the corresponding entries in `ModLoader/Configs/TASSupport.cfg` with the game closed. The following example enables TAS, keeps normal rendering, and holds the recorded clock through score settlement. For automatic playback set AutoLoadTAS to a movie basename without the suffix and AutoLoadLevel to a number from 1 to 13.
+Enable TAS with `Misc.Enable` when you want to record or play a movie. Contact ordering, input cleanup, x87 precision protection and timing through settlement are **on by default**. A saved setting of `0` still disables the corresponding option. When upgrading, check `ModLoader/Configs/TASSupport.cfg` with the game closed, especially if you previously disabled `Replay.Enabled` or `Misc.PlayThroughSettlement`.
+
+The following example enables TAS with normal rendering. For automatic playback set AutoLoadTAS to a movie basename without the suffix and AutoLoadLevel to a number from 1 to 13.
 
 ```text
 Misc {
@@ -40,7 +42,7 @@ Replay {
 }
 ```
 
-- **PlayThroughSettlement** defaults to off. When enabled for playback, LevelFinish keeps using the movie's timing and remaining inputs until PreEndLevel. At EOF after LevelFinish, input goes neutral and the last positive recorded delta is reused. An unfinished movie still stops at EOF. Simultaneous recording retains the original cutoff. The settlement log reports energy and lives before the level bonus.
+- **PlayThroughSettlement** keeps the movie's timing and remaining inputs from LevelFinish through PreEndLevel. At EOF after LevelFinish, input goes neutral and the last positive recorded delta is reused. An unfinished movie still stops at EOF. Simultaneous recording retains the original cutoff. Set this to `0` for the previous cutoff at LevelFinish. The settlement log reports energy and lives before the level bonus.
 - **Replay.Enabled** controls the four replay fixes. They are latched when recording or playback starts. No active TAS means no contact, precision or camera changes.
 - **StableContacts** replaces the address comparison for pairs of movable objects with a CK object ID comparison. It checks the original x86 physics code before applying a temporary change inside the game process. If the engine differs or another mod already replaced the comparison, the plugin logs a warning and skips it. Check for `CK order 1` in the log.
 - **ResetPlayerForces** clears the old player body's input force references at OnUnphysicalize. It also stops any active Hit Sounds listeners still targeting that body. Unpausing during a transformation can otherwise leave the new ball using listeners for the removed ball. The normal game script attaches fresh listeners to the new body.

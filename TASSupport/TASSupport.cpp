@@ -60,7 +60,7 @@ void TASSupport::OnLoad() {
 
     m_PlayThroughSettlement = GetConfig()->GetProperty("Misc", "PlayThroughSettlement");
     m_PlayThroughSettlement->SetComment("Keep TAS timing through score settlement. After EOF, use neutral input and the last positive frame duration.");
-    m_PlayThroughSettlement->SetDefaultBoolean(false);
+    m_PlayThroughSettlement->SetDefaultBoolean(true);
 
     m_ExitKey = GetConfig()->GetProperty("Misc", "ExitKey");
     m_ExitKey->SetComment("Press to exit game quickly");
