@@ -1,4 +1,5 @@
 #include "TasReplay.h"
+#include "VirtualOrder.h"
 
 #include "BML/IBML.h"
 #include "BML/IConfig.h"
@@ -238,6 +239,7 @@ void TasReplay::InitConfig(IConfig &config) {
         p->SetDefaultBoolean(initial);
     };
     flag("Enabled", true, "Enable deterministic replay fixes while recording or playing.");
+    flag("VirtualCK", true, "Normalize module activation for a cold start with BML+ 0.3.14.");
     flag("StableContacts", true, "Order movable contacts by CK object ID.");
     flag("ResetPlayerForces", true, "Clear input handles and detach hit sounds when removing the player body.");
     flag("GuardPrecision", true, "Preserve the normal Player x87 precision during replay.");
@@ -254,6 +256,8 @@ void TasReplay::Begin(IBML &bml, ILogger &logger, IConfig &config) {
     m_ResetForces = flag("ResetPlayerForces");
     m_Precision = flag("GuardPrecision");
     m_Lossless = flag("LosslessTurns264");
+    if (flag("VirtualCK"))
+        VirtualOrder::Begin(*bml.GetCKContext(), logger);
     m_BML = &bml;
     m_Logger = &logger;
     m_Corrections = m_Releases = m_Turns = 0;
@@ -323,6 +327,7 @@ void TasReplay::CheckPrecision() {
 void TasReplay::Start() {
     if (!m_BML)
         return;
+    VirtualOrder::Loaded();
     m_Watching = m_Lossless;
     m_Respawning = m_Snapped = m_HaveAxes = false;
     if (m_Watching)
@@ -341,6 +346,7 @@ void TasReplay::OnProcess() {
     if (!m_BML)
         return;
     CheckPrecision();
+    VirtualOrder::Update();
     if (m_Watching)
         UpdateCamera();
 }
@@ -350,6 +356,7 @@ void TasReplay::End() {
         return;
     m_Watching = false;
     RestoreTurnDuration();
+    VirtualOrder::End();
     RestoreContacts();
 #if defined(_MSC_VER) && defined(_M_IX86)
     if (m_Precision) {
